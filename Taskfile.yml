@@ -1,0 +1,277 @@
+# basically a makefile for windows
+version: "3"
+
+dotenv: [".env"]
+
+vars:
+  FRONTEND_DIR: apps/frontend
+  BACKEND_APP: apps/backend/app/main.py
+  SERVICES_DIR: services
+
+tasks:
+  install:
+    desc: Install backend + frontend deps
+    cmds:
+      - uv venv --python 3.11
+      - uv pip install setuptools wheel numpy msgpack-rpc-python
+      - uv sync --all-groups --python 3.11 --no-build-isolation-package airsim
+      - cmd: cd {{.FRONTEND_DIR}} && yarn install
+
+  dev:
+    desc: Runs backend and frontend in dev mode
+    deps:
+      - backend-dev
+      - frontend-dev
+
+  backend-dev:
+    cmds:
+      - uv run --no-sync uvicorn app.main:app --port {{.BACKENDPORT}} --app-dir apps/backend
+    env:
+      PYTHONPATH: "{{.ROOT_DIR}}"
+
+  frontend-dev:
+    internal: true
+    dir: "{{.FRONTEND_DIR}}"
+    cmds:
+      - yarn dev
+
+  build:
+    desc: Builds and packages app into a single executable
+    deps:
+      - sim-stage
+    cmds:
+      - |
+          uv run pyinstaller --onefile --name GestureBasedDroneControl-Backend \
+          --paths . \
+          --icon packaging/app-icon.ico \
+          --collect-all mediapipe \
+          --collect-all airsim \
+          --collect-all projectairsim \
+          --collect-all cryptography \
+          --collect-all bcrypt \
+          --collect-all asyncpg \
+          --collect-all keyboard \
+          --collect-all tornado \
+          --collect-all sklearn \
+          --add-data "vendors/sim_config:vendors/sim_config" \
+          --add-data "services/cv_pipeline/gestures/recognizers/models:services/cv_pipeline/gestures/recognizers/models" \
+          --hidden-import cv2 \
+          --hidden-import services \
+          --hidden-import jwt.algorithms \
+          --hidden-import email_validator \
+          --hidden-import sqlalchemy.dialects.sqlite \
+          --hidden-import sqlalchemy.dialects.postgresql \
+          --hidden-import sqlalchemy.dialects.postgresql.asyncpg \
+          --hidden-import uvicorn.logging \
+          --hidden-import uvicorn.loops.auto \
+          --hidden-import uvicorn.protocols.http.auto \
+          --hidden-import uvicorn.protocols.websockets.auto \
+          --hidden-import uvicorn.lifespan.on \
+          --hidden-import aiosqlite \
+          --hidden-import win32api \
+          --hidden-import win32con \
+          --hidden-import win32job \
+          apps/backend/app/main.py
+
+      - cd apps/frontend && yarn electron-build
+
+
+  clean:
+    desc: removes all folders related to packaged executable
+    cmds:
+      - rm -r release dist apps/frontend/dist build
+
+  test:
+    desc: Runs Unit Tests, Integration and End to End tests
+    cmds:
+      - task: unit-test
+      - task: integration-test
+      - task: e2e-test
+
+  unit-test:
+    desc: Runs Frontend and Backend Unit Tests
+    cmds:
+      - task: backend-unit-test
+      - task: frontend-unit-test
+
+  backend-unit-test:
+    desc: Runs Backend Unit Tests
+    cmds:
+      - uv run pytest apps/backend/tests services/tests --cov  --cov-report=xml:apps/backend/coverage.xml --cov-report=term-missing --cov-fail-under=80
+
+  frontend-unit-test:
+    desc: Runs Frontend Unit Tests
+    dir: "{{.FRONTEND_DIR}}"
+    cmds:
+      - yarn unit-test
+
+  integration-test:
+    desc: Runs Integration Tests
+    cmds:
+      # tests/nfr has its own job (task nfr-test); its timing runs must not run twice
+      - uv run pytest tests --ignore=tests/nfr --cov --cov-report=term-missing
+
+  contracts:
+    desc: Validates API service contracts
+    cmds:
+      - uv run python packages/api-contracts/validate_contracts.py
+
+  e2e-test:
+    desc: Runs End to End Tests
+    dir: "{{.FRONTEND_DIR}}"
+    cmds:
+      - yarn e2e-test
+
+  nfr-test:
+    desc: Runs every NFR test (backend + frontend) and regenerates docs/nfr (matrix + evidence page)
+    cmds:
+      - defer: uv run python tests/nfr/report.py
+      - task: nfr-backend
+      - task: nfr-frontend
+
+  nfr-backend:
+    desc: Backend NFR tests (performance, usability, security, reliability) - pytest
+    cmds:
+      - uv run pytest tests/nfr -q -m "not slow"
+
+  nfr-frontend:
+    desc: Frontend NFR tests (render rate, page load, accessibility, layout) - Playwright
+    dir: "{{.FRONTEND_DIR}}"
+    cmds:
+      - yarn nfr-test
+
+  nfr-lighthouse:
+    desc: Lighthouse audit of the production build (needs a preview server on 4173)
+    cmds:
+      - ./tests/nfr/lighthouse/run-lighthouse.sh
+
+  nfr-jmeter:
+    desc: JMeter REST load test (needs the backend on 3001)
+    cmds:
+      - rm -rf docs/nfr/evidence/jmeter/report docs/nfr/evidence/jmeter/results.jtl
+      - mkdir -p docs/nfr/evidence/jmeter
+      - jmeter -n -t tests/nfr/jmeter/gbdc-rest-load.jmx -l docs/nfr/evidence/jmeter/results.jtl -e -o docs/nfr/evidence/jmeter/report
+
+  nfr-report:
+    desc: Rebuilds docs/nfr/MATRIX.md and docs/nfr/EVIDENCE.md from the evidence already recorded
+    cmds:
+      - uv run python tests/nfr/report.py
+
+  lint:
+    desc: Runs lint checks
+    deps:
+      - backend-lint
+      - frontend-lint
+      - contracts
+
+  backend-lint:
+    cmds:
+      - uv run ruff check --output-format=github
+
+  frontend-lint:
+    dir: "{{.FRONTEND_DIR}}"
+    cmds:
+      - yarn lint
+      - yarn format:check
+
+  fix:
+    desc: Automatically fixes Ruff issues
+    deps:
+      - backend-fix
+      - frontend-fix
+
+  backend-fix:
+    cmds:
+      - uv run ruff format .
+      - uv run ruff check --fix .
+
+  frontend-fix:
+    dir: "{{.FRONTEND_DIR}}"
+    cmds:
+      - yarn format
+
+  cv-camera:
+    desc: Camera feed only
+    dir: "{{.SERVICES_DIR}}"
+    cmds:
+      - uv run python -m cv_pipeline.camera.camera_feed
+
+  cv-detector:
+    desc: Camera + hand detection
+    dir: "{{.SERVICES_DIR}}"
+    cmds:
+      - uv run python -m cv_pipeline.hand_detection.mediapipe_detector
+
+  cv-engine:
+    desc: Camera + detector + gesture engine
+    dir: "{{.SERVICES_DIR}}"
+    cmds:
+      - uv run python -m cv_pipeline.gestures.gesture_engine
+
+  cv-pipeline:
+    desc: full async pipeline (landmarks + fps + speed + confidence)
+    cmds:
+      - uv run python -m services.cv_pipeline.processing.pipeline
+
+  cv-motion:
+    desc: camera and detector and motion recognizer
+    cmds:
+      - uv run python -m services.cv_pipeline.gestures.recognizers.motion_based
+
+  landing:
+    desc: Runs the landing page (seperate port from frontend)
+    dir: landing_page
+    cmds:
+      - yarn dev
+
+  prereqs:
+    desc: install all prereqs (add more as identified)
+    cmds:
+      - cmd: winget install Python.Python.3.11 astral-sh.uv Microsoft.DirectX --accept-package-agreements --accept-source-agreements
+        platforms: [windows]
+      - cmd: npm install -g yarn
+        platforms: [windows]
+      - cmd: |
+          sudo apt update && sudo apt install  -y python3.11 python3.11-venv nodejs npm curl
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          npm install -g yarn
+        platforms: [linux]
+
+  sim-stage:
+    desc: Stage sim + signalling server into the build
+    vars:
+      PROJ: Blocks
+    requires:
+      vars: [SIM_SRC]
+    cmds:
+      - cmd: |
+          set -e
+          rm -rf build/sim build/signalling
+          mkdir -p build/sim
+
+          if [ -d "{{.SIM_SRC}}" ]; then
+            cp -a "{{.SIM_SRC}}/." build/sim/
+          else
+            unzip -q "{{.SIM_SRC}}" -d build/sim
+          fi
+          [ -d "build/sim/{{.PROJ}}" ] || { echo "no {{.PROJ}}/ at the root of {{.SIM_SRC}}"; exit 1; }
+
+          WS="build/sim/{{.PROJ}}/Samples/PixelStreaming/WebServers"
+          [ -d "$WS/SignallingWebServer" ] || (cd "$WS" && ./get_ps_servers.sh)
+          (cd "$WS/SignallingWebServer" && npm install --omit=dev)
+
+          mv "$WS/SignallingWebServer" build/signalling
+          test -f build/signalling/Public/player.html || { echo "player.html missing"; exit 1; }
+
+          rm -rf "build/sim/{{.PROJ}}/Samples"
+          find build/sim -name 'libonnxruntime_providers_cuda.so' -delete
+          find build/sim -name 'libonnxruntime_providers_tensorrt.so' -delete
+          find build/sim -name '*.pdb' -delete
+
+          BIN="build/sim/{{.PROJ}}/Binaries/Linux/{{.PROJ}}-Linux-Shipping"
+          chmod +x "$BIN"
+          test -x "$BIN" || { echo "not executable: $BIN"; exit 1; }
+          echo "staged: build/sim + build/signalling"
+        platforms: [linux, darwin]
+      - cmd: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/sim-stage.ps1 -SimSrc "{{.SIM_SRC}}" -Proj "{{.PROJ}}"
+        platforms: [windows]
